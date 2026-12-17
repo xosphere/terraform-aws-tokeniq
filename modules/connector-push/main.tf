@@ -42,6 +42,13 @@ resource "aws_cloudwatch_event_rule" "source" {
     { source = [coalesce(each.value.partner_event_source, each.value.aws_source)] },
     length(each.value.detail_types) == 0 ? {} : { "detail-type" = each.value.detail_types },
   ))
+
+  lifecycle {
+    precondition {
+      condition     = length("${var.name_prefix}-connector-push-${each.key}") <= 64
+      error_message = "EventBridge rule names must fit in 64 characters; shorten name_prefix or the source name."
+    }
+  }
 }
 
 resource "aws_cloudwatch_event_target" "source" {
@@ -50,6 +57,17 @@ resource "aws_cloudwatch_event_target" "source" {
   rule           = aws_cloudwatch_event_rule.source[each.key].name
   event_bus_name = aws_cloudwatch_event_rule.source[each.key].event_bus_name
   arn            = aws_sqs_queue.push.arn
+
+  # Events EventBridge cannot deliver (queue policy, throttling) land in the
+  # DLQ after the retries instead of being dropped.
+  retry_policy {
+    maximum_event_age_in_seconds = 3600
+    maximum_retry_attempts       = 24
+  }
+
+  dead_letter_config {
+    arn = aws_sqs_queue.push_dlq.arn
+  }
 }
 
 resource "aws_sqs_queue" "push_dlq" {
@@ -68,6 +86,35 @@ resource "aws_sqs_queue" "push" {
   redrive_policy = jsonencode({
     deadLetterTargetArn = aws_sqs_queue.push_dlq.arn
     maxReceiveCount     = 5
+  })
+}
+
+# Only the push queue may redrive into the DLQ. A separate resource: the
+# queue's redrive_policy already references the DLQ.
+resource "aws_sqs_queue_redrive_allow_policy" "push_dlq" {
+  queue_url = aws_sqs_queue.push_dlq.id
+  redrive_allow_policy = jsonencode({
+    redrivePermission = "byQueue"
+    sourceQueueArns   = [aws_sqs_queue.push.arn]
+  })
+}
+
+# The rules' targets dead-letter undeliverable events here.
+resource "aws_sqs_queue_policy" "push_dlq" {
+  queue_url = aws_sqs_queue.push_dlq.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect    = "Allow"
+        Principal = { Service = "events.amazonaws.com" }
+        Action    = "sqs:SendMessage"
+        Resource  = aws_sqs_queue.push_dlq.arn
+        Condition = {
+          ArnEquals = { "aws:SourceArn" = [for r in aws_cloudwatch_event_rule.source : r.arn] }
+        }
+      }
+    ]
   })
 }
 

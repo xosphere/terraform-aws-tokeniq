@@ -9,7 +9,7 @@ mock_provider "aws" {
     defaults = { name = "us-west-2", region = "us-west-2" }
   }
   mock_data "aws_partition" {
-    defaults = { partition = "aws" }
+    defaults = { partition = "aws", dns_suffix = "amazonaws.com" }
   }
   mock_data "aws_caller_identity" {
     defaults = { account_id = "111122223333" }
@@ -55,6 +55,9 @@ mock_provider "aws" {
   }
   mock_resource "aws_launch_template" {
     defaults = { id = "lt-0123456789abcdef0", arn = "arn:aws:ec2:us-west-2:111122223333:launch-template/lt-0123456789abcdef0" }
+  }
+  mock_resource "aws_kms_key" {
+    defaults = { arn = "arn:aws:kms:us-west-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab" }
   }
   mock_resource "aws_s3_bucket" {
     defaults = { arn = "arn:aws:s3:::mock" }
@@ -154,7 +157,7 @@ run "renders_runner_shape_and_grants" {
       },
       {
         Effect   = "Allow"
-        Action   = "secretsmanager:PutSecretValue"
+        Action   = ["secretsmanager:PutSecretValue", "secretsmanager:UpdateSecretVersionStage"]
         Resource = ["arn:aws:secretsmanager:eu-west-1:111122223333:secret:tokeniq/jira-eu-123456"]
       },
       {
@@ -317,4 +320,115 @@ run "settings_keep_their_shape" {
     condition     = output.connectors_env == "{\"trello\":{\"enabled\":true,\"secret_arn\":\"arn:aws:secretsmanager:us-west-2:111122223333:secret:t-AbCdEf\",\"settings\":{\"archived_state\":\"scrap\",\"boards\":[],\"list_states\":{},\"n\":\"5\"}}}"
     error_message = "Empty lists stay lists, empty maps stay maps, and scalars become strings."
   }
+}
+
+# The secret and its key are created in the caller's root: their ARNs are
+# unknown at plan, and every count must still be known.
+run "secret_created_in_same_root_plans" {
+  command = plan
+
+  module {
+    source = "./tests/fixtures/same-root-secret"
+  }
+
+  variables {
+    rotate = true
+  }
+}
+
+# The push module on its own, applied against the mock: the queue and DLQ
+# policies admit only the module's rules.
+run "push_queue_policies_apply" {
+  command = apply
+
+  module {
+    source = "./modules/connector-push"
+  }
+
+  variables {
+    name_prefix = "tokeniq"
+    sources = {
+      codepipeline = { aws_source = "aws.codepipeline" }
+    }
+  }
+
+  assert {
+    condition = jsondecode(output.queue_policy).Statement == [
+      {
+        Effect    = "Allow"
+        Principal = { Service = "events.amazonaws.com" }
+        Action    = "sqs:SendMessage"
+        Resource  = "arn:aws:sqs:us-west-2:111122223333:mock"
+        Condition = { ArnEquals = { "aws:SourceArn" = ["arn:aws:events:us-west-2:111122223333:rule/mock"] } }
+      }
+    ]
+    error_message = "Only the module's rules may send to the push queue."
+  }
+  assert {
+    condition     = jsondecode(output.dlq_policy).Statement[0].Condition.ArnEquals["aws:SourceArn"] == ["arn:aws:events:us-west-2:111122223333:rule/mock"]
+    error_message = "Only the module's rules may dead-letter into the DLQ."
+  }
+}
+
+run "rejects_explicit_null_secret_arn" {
+  command = plan
+  variables {
+    connectors = { trello = { secret_arn = null, role_arn = "arn:aws:iam::111122223333:role/r" } }
+  }
+  expect_failures = [var.connectors]
+}
+
+run "rejects_list_settings" {
+  command = plan
+  variables {
+    connectors = { trello = { secret_arn = "arn:aws:secretsmanager:us-west-2:111122223333:secret:t-AbCdEf", settings = ["a", "b"] } }
+  }
+  expect_failures = [var.connectors]
+}
+
+run "rejects_interval_under_a_minute" {
+  command = plan
+  variables {
+    connectors = { trello = { secret_arn = "arn:aws:secretsmanager:us-west-2:111122223333:secret:t-AbCdEf", interval = "5s" } }
+  }
+  expect_failures = [var.connectors]
+}
+
+run "rejects_zero_minute_interval" {
+  command = plan
+  variables {
+    connectors = { trello = { secret_arn = "arn:aws:secretsmanager:us-west-2:111122223333:secret:t-AbCdEf", interval = "0h0m30s" } }
+  }
+  expect_failures = [var.connectors]
+}
+
+run "accepts_minute_intervals_and_null_enabled" {
+  command = plan
+  variables {
+    connectors = {
+      trello = { secret_arn = "arn:aws:secretsmanager:us-west-2:111122223333:secret:t-AbCdEf", interval = "1m", enabled = null }
+      linear = { secret_arn = "arn:aws:secretsmanager:us-west-2:111122223333:secret:l-AbCdEf", interval = "1h30m15s" }
+    }
+  }
+  assert {
+    condition     = jsondecode(output.connectors_env).trello.enabled == true
+    error_message = "enabled = null must mean the default (true)."
+  }
+}
+
+run "rejects_secret_in_another_partition" {
+  command = plan
+  variables {
+    connectors = { trello = { secret_arn = "arn:aws-us-gov:secretsmanager:us-gov-west-1:111122223333:secret:t-AbCdEf" } }
+  }
+  expect_failures = [var.connectors]
+}
+
+run "rejects_long_name_prefix_with_push" {
+  command = plan
+  variables {
+    name_prefix    = "a-very-long-prefix-x"
+    connector_push = { codepipeline_events_for_deploys = { aws_source = "aws.codepipeline" } }
+  }
+  expect_failures = [var.connector_push]
 }

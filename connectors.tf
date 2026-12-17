@@ -20,20 +20,27 @@ locals {
   connectors_runner_identity = false
 
   # Normalised connections: every attribute present, typed, null when unset.
+  # Whether a connection has a secret or key comes from the attribute being
+  # set (contains(keys(c), ...)), never from its value: a secret created in
+  # the caller's root has an unknown ARN at plan time, and every count and
+  # filter below must still be known. Explicit nulls are rejected by the
+  # variable's validation. enabled = null means the default.
   connections = {
     for name, c in var.connectors : name => {
       connector             = try(c.connector, null)
-      enabled               = tobool(try(c.enabled, true))
+      enabled               = tobool(try(coalesce(c.enabled, true), true))
+      has_secret            = contains(keys(c), "secret_arn")
+      has_kms_key           = contains(keys(c), "kms_key_arn")
       secret_arn            = try(c.secret_arn, null)
       kms_key_arn           = try(c.kms_key_arn, null)
       base_url              = try(c.base_url, null)
       interval              = try(c.interval, null)
-      rotate_refresh_token  = tobool(try(c.rotate_refresh_token, false))
+      rotate_refresh_token  = tobool(try(coalesce(c.rotate_refresh_token, false), false))
       role_arn              = try(c.role_arn, null)
       external_id           = try(c.external_id, null)
       audience              = try(c.audience, null)
       service_account_email = try(c.service_account_email, null)
-      identity_only         = try(c.secret_arn, null) == null
+      identity_only         = !contains(keys(c), "secret_arn")
     }
   }
 
@@ -59,7 +66,7 @@ locals {
     for name, c in local.connections : name => merge(
       { enabled = local.connection_runs[name] },
       c.connector == null ? {} : { connector = c.connector },
-      c.secret_arn == null ? {} : { secret_arn = c.secret_arn },
+      c.has_secret ? { secret_arn = c.secret_arn } : {},
       c.base_url == null ? {} : { base_url = c.base_url },
       c.interval == null ? {} : { interval = c.interval },
       length(local.connection_settings[name]) == 0 ? {} : { settings = local.connection_settings[name] },
@@ -80,18 +87,23 @@ locals {
 
   # IAM inputs: only connections that will poll read their secret, and only
   # rotating own_oauth_app connections may write it.
-  connector_read_secret_arns = sort(distinct([
-    for name, c in local.connections : c.secret_arn if local.connection_runs[name] && c.secret_arn != null
-  ]))
-  connector_write_secret_arns = sort(distinct([
-    for name, c in local.connections : c.secret_arn if local.connection_runs[name] && c.secret_arn != null && c.rotate_refresh_token
-  ]))
+  # The bool gates the policy's count (plan-known); the ARN lists only fill
+  # its body, so they may be unknown until apply.
+  connector_secrets_enabled = anytrue([
+    for name, c in local.connections : local.connection_runs[name] && c.has_secret
+  ])
+  connector_read_secret_arns = distinct([
+    for name, c in local.connections : c.secret_arn if local.connection_runs[name] && c.has_secret
+  ])
+  connector_write_secret_arns = distinct([
+    for name, c in local.connections : c.secret_arn if local.connection_runs[name] && c.has_secret && c.rotate_refresh_token
+  ])
   connector_kms_grants = [
     for name, c in local.connections : {
       key_arn    = c.kms_key_arn
       secret_arn = c.secret_arn
       write      = c.rotate_refresh_token
-    } if local.connection_runs[name] && c.kms_key_arn != null
+    } if local.connection_runs[name] && c.has_secret && c.has_kms_key
   ]
 
   # Hosts the collector calls per running connection: the base_url host, else
@@ -108,6 +120,8 @@ locals {
     ) if local.connection_runs[name]
   }
 }
+
+data "aws_partition" "current" {}
 
 module "connector_push" {
   count  = length(var.connector_push) > 0 ? 1 : 0

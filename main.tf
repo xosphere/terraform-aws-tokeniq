@@ -165,6 +165,7 @@ module "services" {
 
   # Connectors (connectors.tf).
   connectors_env              = local.connectors_env
+  connector_secrets_enabled   = local.connector_secrets_enabled
   connector_read_secret_arns  = local.connector_read_secret_arns
   connector_write_secret_arns = local.connector_write_secret_arns
   connector_kms_grants        = local.connector_kms_grants

@@ -187,7 +187,9 @@ resource "aws_iam_role_policy" "collector_store_apply" {
 # The connector runner reads each connection's secret at runtime with the
 # task role (not via ECS secret injection: it re-reads on rotation and builds
 # a Secrets Manager client per ARN region). Exactly the configured ARNs, in
-# any region; PutSecretValue only for rotating own_oauth_app connections.
+# any region. Rotating own_oauth_app connections also get PutSecretValue and
+# UpdateSecretVersionStage: the runner writes the rotated refresh token under
+# a private stage label, then moves AWSCURRENT to it.
 # aws/secretsmanager-encrypted secrets need no KMS grant; a customer-managed
 # key is granted per key, only through Secrets Manager and only for the
 # connection's own secret (the SecretARN encryption context).
@@ -203,7 +205,7 @@ locals {
       Resource = g[0].key_arn
       Condition = {
         StringEquals = {
-          "kms:ViaService"                  = "secretsmanager.${split(":", g[0].key_arn)[3]}.amazonaws.com"
+          "kms:ViaService"                  = "secretsmanager.${split(":", g[0].key_arn)[3]}.${local.dns_suffix}"
           "kms:EncryptionContext:SecretARN" = sort(distinct([for x in g : x.secret_arn]))
         }
       }
@@ -212,7 +214,7 @@ locals {
 }
 
 resource "aws_iam_role_policy" "collector_connector_secrets" {
-  count = length(var.connector_read_secret_arns) > 0 ? 1 : 0
+  count = var.connector_secrets_enabled ? 1 : 0
 
   name = "connector-secrets"
   role = aws_iam_role.collector_task.id
@@ -224,14 +226,14 @@ resource "aws_iam_role_policy" "collector_connector_secrets" {
         {
           Effect   = "Allow"
           Action   = "secretsmanager:GetSecretValue"
-          Resource = var.connector_read_secret_arns
+          Resource = sort(var.connector_read_secret_arns)
         }
       ],
       length(var.connector_write_secret_arns) == 0 ? [] : [
         {
           Effect   = "Allow"
-          Action   = "secretsmanager:PutSecretValue"
-          Resource = var.connector_write_secret_arns
+          Action   = ["secretsmanager:PutSecretValue", "secretsmanager:UpdateSecretVersionStage"]
+          Resource = sort(var.connector_write_secret_arns)
         }
       ],
       local.connector_kms_statements,

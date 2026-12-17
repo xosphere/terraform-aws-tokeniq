@@ -273,7 +273,7 @@ module "tokeniq" {
 | `kms_key_arn` | The secret's customer-managed KMS key, same region. Omit for `aws/secretsmanager` |
 | `base_url` | https API root override (self-hosted, per-site instances) |
 | `settings` | The connector's settings: strings, lists of strings or maps of strings |
-| `interval` | Poll interval, a Go duration of at least `1m` |
+| `interval` | Poll interval of at least `1m` in whole hours, minutes and seconds (`15m`, `1h30m`) |
 | `rotate_refresh_token` | Default `false`. Set for `own_oauth_app` connections whose refresh tokens rotate (Jira 3LO, Linear auth code) |
 | `role_arn`, `external_id` / `audience`, `service_account_email` | `iam_role` / `wif` identity instead of a secret. Validated, but the runner does not support identities yet (TIQ-710), so identity-only connections are left out of `TOKENIQ_CONNECTORS` (and get no grants) and a warning names them |
 
@@ -289,11 +289,19 @@ What the module does with it:
   connector keys it doesn't have built in, and the collector then fails to
   start, so match the collector image to the connectors you configure.
 - Grants the collector **task** role `secretsmanager:GetSecretValue` on exactly
-  the secrets of the connections that poll, `secretsmanager:PutSecretValue`
-  only on those with `rotate_refresh_token`, and, per customer-managed key,
+  the secrets of the connections that poll, `secretsmanager:PutSecretValue` and
+  `secretsmanager:UpdateSecretVersionStage` only on those with
+  `rotate_refresh_token` (the runner writes the rotated token under a private
+  stage label, then moves `AWSCURRENT`), and, per customer-managed key,
   `kms:Decrypt` (plus `kms:GenerateDataKey` for rotating secrets) on that key
   only, through Secrets Manager in the secret's region and only for those
   secrets (`kms:EncryptionContext:SecretARN`). No wildcards.
+- The secret and its KMS key may be created in the same root
+  (`secret_arn = aws_secretsmanager_secret.x.arn`): whether a connection has a
+  secret is decided by the attribute being set, so omit `secret_arn` /
+  `kms_key_arn` rather than setting them to `null`. ARNs must be in the
+  deployment's partition. The `kms:ViaService` value uses the partition's DNS
+  suffix; for `aws-cn` (`amazonaws.com.cn`) it is unverified.
 
 ### Egress
 
@@ -345,8 +353,9 @@ fills and messages expire after 4 days, so leave `connector_push` empty (the
 default) unless you are testing. The collector gets the queue URL as
 `TOKENIQ_CONNECTORS_PUSH_SQS_QUEUE_URL` (provisional name). Partner payloads can
 carry content such as titles; the consumer drops it, and it never leaves your
-account. Rule names are `<name_prefix>-connector-push-<source>`, so keep
-`name_prefix` within 16 characters (EventBridge's 64-character limit).
+account. Rule names are `<name_prefix>-connector-push-<source>` and must fit
+EventBridge's 64-character limit (validated). Events EventBridge cannot
+deliver are retried for an hour, then dead-lettered to the push DLQ.
 
 ## Key outputs
 

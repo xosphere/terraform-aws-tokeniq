@@ -319,9 +319,11 @@ variable "connectors" {
       base_url              = https API root override (self-hosted or per-site instances)
       settings              = the connector's settings: each value a string, a list of strings
                               or a map of strings (Trello: boards = [...], list_states = {...})
-      interval              = poll interval, a Go duration of at least 1m (runner default when unset)
-      rotate_refresh_token  = bool, default false: grants secretsmanager:PutSecretValue on the
-                              secret, for own_oauth_app connections whose refresh tokens rotate
+      interval              = poll interval of at least 1m in whole h/m/s, e.g. "15m", "1h30m"
+                              (runner default when unset)
+      rotate_refresh_token  = bool, default false: grants secretsmanager:PutSecretValue and
+                              UpdateSecretVersionStage on the secret, for own_oauth_app
+                              connections whose refresh tokens rotate
       role_arn, external_id = iam_role identity (instead of secret_arn)
       audience, service_account_email = wif identity (instead of secret_arn)
     An enabled connection needs secret_arn or an identity. Identity-only connections are
@@ -360,9 +362,20 @@ variable "connectors" {
 
   validation {
     condition = alltrue([for name, c in var.connectors :
-      can(tobool(try(c.enabled, true))) && can(tobool(try(c.rotate_refresh_token, false)))
+      can(tobool(try(coalesce(c.enabled, true), true))) && can(tobool(try(coalesce(c.rotate_refresh_token, false), false)))
     ])
     error_message = "connectors: enabled and rotate_refresh_token must be booleans."
+  }
+
+  # Whether a connection has a secret or key is decided by the attribute being
+  # set, so its value can be unknown at plan (a secret created in the same
+  # root); an explicit null would read as set.
+  validation {
+    condition = alltrue([for name, c in var.connectors :
+      (!contains(keys(c), "secret_arn") || try(c.secret_arn != null, true)) &&
+      (!contains(keys(c), "kms_key_arn") || try(c.kms_key_arn != null, true))
+    ])
+    error_message = "connectors: omit secret_arn or kms_key_arn rather than setting it to null."
   }
 
   validation {
@@ -374,8 +387,8 @@ variable "connectors" {
 
   validation {
     condition = alltrue([for name, c in var.connectors :
-      !try(tobool(try(c.enabled, true)), true) ||
-      try(c.secret_arn, null) != null ||
+      !try(tobool(coalesce(c.enabled, true)), true) ||
+      contains(keys(c), "secret_arn") ||
       try(c.role_arn, null) != null ||
       (try(c.audience, null) != null && try(c.service_account_email, null) != null)
     ])
@@ -384,7 +397,7 @@ variable "connectors" {
 
   validation {
     condition = alltrue([for name, c in var.connectors :
-      !try(tobool(try(c.rotate_refresh_token, false)), false) || try(c.secret_arn, null) != null
+      !try(tobool(coalesce(c.rotate_refresh_token, false)), false) || contains(keys(c), "secret_arn")
     ])
     error_message = "connectors: rotate_refresh_token requires secret_arn (the runner writes the rotated refresh token back to that secret)."
   }
@@ -402,6 +415,14 @@ variable "connectors" {
 
   validation {
     condition = alltrue([for name, c in var.connectors :
+      (try(c.secret_arn, null) == null || split(":", c.secret_arn)[1] == data.aws_partition.current.partition) &&
+      (try(c.kms_key_arn, null) == null || split(":", c.kms_key_arn)[1] == data.aws_partition.current.partition)
+    ])
+    error_message = "connectors: secret_arn and kms_key_arn must be in this deployment's partition (arn:aws, arn:aws-us-gov or arn:aws-cn)."
+  }
+
+  validation {
+    condition = alltrue([for name, c in var.connectors :
       try(c.base_url, null) == null || can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^\\s]*)?$", c.base_url))
     ])
     error_message = "connectors: base_url must be an https URL."
@@ -409,14 +430,18 @@ variable "connectors" {
 
   validation {
     condition = alltrue([for name, c in var.connectors :
-      try(c.interval, null) == null || can(regex("^([0-9]+(\\.[0-9]+)?(h|m|s))+$", c.interval))
+      try(c.interval, null) == null || try(
+        can(regex("^([0-9]+h)?([0-9]+m)?([0-9]+s)?$", c.interval)) &&
+        (tonumber(try(regex("^([0-9]+)h", c.interval)[0], "0")) > 0 || tonumber(try(regex("([0-9]+)m", c.interval)[0], "0")) > 0),
+        false
+      )
     ])
-    error_message = "connectors: interval must be a Go duration such as \"15m\" or \"1h30m\" (the runner requires at least 1m)."
+    error_message = "connectors: interval must be a duration of at least 1m in whole hours, minutes and seconds, such as \"15m\", \"1h\" or \"1h30m\"."
   }
 
   validation {
     condition = alltrue([for name, c in var.connectors :
-      try(c.settings, null) == null || try(alltrue([for k, v in c.settings :
+      try(c.settings, null) == null || can(keys(c.settings)) && try(alltrue([for k, v in c.settings :
         v != null && (
           can(tostring(v)) ||
           try(alltrue([for e in tolist(v) : e != null && can(tostring(e))]), false) ||
@@ -486,6 +511,11 @@ variable "connector_push" {
       s.aws_source == null || can(regex("^aws\\.[a-z0-9.-]+$", s.aws_source)) && !startswith(coalesce(s.aws_source, "x"), "aws.partner")
     ])
     error_message = "connector_push: aws_source must be an AWS service event source such as aws.codepipeline (partner sources go in partner_event_source)."
+  }
+
+  validation {
+    condition     = alltrue([for k, s in var.connector_push : length("${var.name_prefix}-connector-push-${k}") <= 64])
+    error_message = "connector_push: EventBridge rule names (<name_prefix>-connector-push-<source>) must fit in 64 characters; shorten name_prefix or the source name."
   }
 }
 

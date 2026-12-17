@@ -22,3 +22,13 @@ output "rule_patterns" {
   description = "Event pattern of each source's rule."
   value       = { for k, r in aws_cloudwatch_event_rule.source : k => r.event_pattern }
 }
+
+output "queue_policy" {
+  description = "The push queue's access policy JSON."
+  value       = aws_sqs_queue_policy.push.policy
+}
+
+output "dlq_policy" {
+  description = "The push DLQ's access policy JSON (EventBridge dead letters)."
+  value       = aws_sqs_queue_policy.push_dlq.policy
+}
