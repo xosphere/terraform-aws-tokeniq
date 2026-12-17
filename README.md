@@ -38,6 +38,7 @@ customers instantiate only the root):
 | `modules/intake-litellm` | Optional LiteLLM log intake (EventBridge → SQS) |
 | `modules/intake-codecommit` | Optional CodeCommit live push intake |
 | `modules/export` | Optional PrivateLink endpoint to the hosted plane |
+| `modules/connector-push` | Optional connector push (EventBridge partner / AWS-native → SQS) |
 | `modules/gateway` | Optional TokenIQ Gateway (ALB + ECS, signed-bundle config, telemetry push) |
 | `examples/` | Complete, deployable example configurations |
 
@@ -220,11 +221,144 @@ All off by default; each turns on with a flag plus its settings (see
   module never owns a PAT or App key.
 - **Session analyzer** — `session_analyzer_enabled` + an in-account
   OpenAI-compatible LLM endpoint and key secret.
+- **Connectors** — `connectors` (secret ARNs per connection) and, optionally,
+  `connector_push`. See [Connectors](#connectors).
 - **Metadata export to the hosted plane** — `export_endpoint` +
   `export_tenant_key_secret_arn` (both vendor-supplied at onboarding);
   optionally `export_privatelink_service_name` for a private route. Only
   content-free metadata egresses; identity fields are plaintext or
   HMAC-pseudonymized per `export_identity_user_mode` / `export_identity_team_mode`.
+
+## Connectors
+
+The collector's connector runner polls third-party systems (Trello, Linear, and
+more as they ship) from inside your account and exports only identifiers,
+states, times and numbers. Credentials are yours: each connection reads its
+own Secrets Manager secret, which you create and fill. The module takes only the
+secret's ARN, never a value. The console's Data Sources page generates the
+`aws secretsmanager create-secret` command and the module input for each
+connector.
+
+```hcl
+module "tokeniq" {
+  # ...
+
+  connectors = {
+    trello = {
+      secret_arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:tokeniq/trello-AbCdEf"
+      interval   = "15m"
+      settings = {
+        boards      = ["5f1a2b3c4d5e6f7a8b9c0d1e"]
+        list_states = { Done = "qualified", "Won't do" = "scrap" }
+      }
+    }
+    # One connector, several connections: name them and set connector.
+    jira_eu = {
+      connector            = "jira"
+      base_url             = "https://acme-eu.atlassian.net"
+      secret_arn           = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:tokeniq/jira-eu-123456"
+      kms_key_arn          = "arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+      rotate_refresh_token = true # own OAuth app (3LO): the runner writes rotated refresh tokens back
+    }
+  }
+}
+```
+
+| Attribute | Meaning |
+|---|---|
+| key | Connection name, `^[a-z][a-z0-9_]{0,31}$`; the connector key unless `connector` is set |
+| `connector` | Connector key, when the connection name differs |
+| `enabled` | Default `true`. A disabled connection stays in the runner's config but never polls or reads its secret |
+| `secret_arn` | Full secret ARN, including the 6-character suffix (`aws secretsmanager describe-secret --secret-id <name> --query ARN`). Any region |
+| `kms_key_arn` | The secret's customer-managed KMS key, same region. Omit for `aws/secretsmanager` |
+| `base_url` | https API root override (self-hosted, per-site instances) |
+| `settings` | The connector's settings: strings, lists of strings or maps of strings |
+| `interval` | Poll interval of at least `1m` in whole hours, minutes and seconds (`15m`, `1h30m`) |
+| `rotate_refresh_token` | Default `false`. Set for `own_oauth_app` connections whose refresh tokens rotate (Jira 3LO, Linear auth code) |
+| `role_arn`, `external_id` / `audience`, `service_account_email` | `iam_role` / `wif` identity instead of a secret. Validated, but the runner does not support identities yet (TIQ-710), so identity-only connections are left out of `TOKENIQ_CONNECTORS` (and get no grants) and a warning names them |
+
+Unknown attributes are rejected (`scopes` is set on the vendor token, not here).
+The variable is typed `any` because settings mix strings, lists and maps; the
+module checks each attribute itself.
+
+What the module does with it:
+
+- Renders the collector's `TOKENIQ_CONNECTORS` env (output `connectors_env`) with
+  only the fields the runner accepts: `connector`, `enabled`, `secret_arn`,
+  `base_url`, `interval`, `settings`. The runner rejects unknown fields and
+  connector keys it doesn't have built in, and the collector then fails to
+  start, so match the collector image to the connectors you configure.
+- Grants the collector **task** role `secretsmanager:GetSecretValue` on exactly
+  the secrets of the connections that poll, `secretsmanager:PutSecretValue` and
+  `secretsmanager:UpdateSecretVersionStage` only on those with
+  `rotate_refresh_token` (the runner writes the rotated token under a private
+  stage label, then moves `AWSCURRENT`), and, per customer-managed key,
+  `kms:Decrypt` (plus `kms:GenerateDataKey` for rotating secrets) on that key
+  only, through Secrets Manager in the secret's region and only for those
+  secrets (`kms:EncryptionContext:SecretARN`). No wildcards.
+- The secret and its KMS key may be created in the same root
+  (`secret_arn = aws_secretsmanager_secret.x.arn`): whether a connection has a
+  secret is decided by the attribute being set, so omit `secret_arn` /
+  `kms_key_arn` rather than setting them to `null`. ARNs must be in the
+  deployment's partition. The `kms:ViaService` value uses the partition's DNS
+  suffix; for `aws-cn` (`amazonaws.com.cn`) it is unverified.
+
+### Egress
+
+The collector's security group allows all outbound traffic, so nothing in the
+module needs to change. If an egress proxy or firewall sits in front of your
+private subnets, allow the API host of each connection (output
+`connector_egress_hosts`) and Secrets Manager in each secret's region
+(`secretsmanager.<region>.amazonaws.com`, or a VPC endpoint).
+
+| Connector | Hosts |
+|---|---|
+| `trello` (built in) | `api.trello.com` |
+| `linear` (built in) | `api.linear.app` |
+| `jira`, `jira_service_management` (planned) | `api.atlassian.com`; `auth.atlassian.com` for OAuth (3LO) |
+| `github` (planned) | `api.github.com`, or your GitHub Enterprise Server `base_url` |
+| `gitlab` (planned) | `gitlab.com`, or your self-managed `base_url` |
+| `pagerduty` (planned) | `api.pagerduty.com` (EU: `api.eu.pagerduty.com`); `identity.pagerduty.com` for OAuth |
+| `datadog` (planned) | `api.<site>` (`api.datadoghq.com`, `api.datadoghq.eu`, …) |
+| `zendesk` (planned) | `<subdomain>.zendesk.com` |
+| `salesforce` (planned) | `login.salesforce.com` and your `<instance>.my.salesforce.com`; static NAT IPs if your org restricts login IPs |
+| `hubspot` (planned) | `api.hubapi.com` |
+| `cloudwatch`, `aws_codepipeline` (planned) | AWS service endpoints in the target region (role-based) |
+
+### Push (optional)
+
+`connector_push` routes events to one SQS queue the collector may read
+(`sqs:ReceiveMessage` / `DeleteMessage` / `GetQueueAttributes` on that queue
+only). Polling stays the source of truth; push only shortens latency. Each
+source sets one of:
+
+- `partner_event_source`: an EventBridge partner event source (PagerDuty,
+  Datadog, Zendesk, …). Set up the vendor's EventBridge integration first so the
+  source exists in your account. The module creates its partner event bus,
+  unless you set `create_partner_event_bus = false` because the bus already
+  exists.
+- `aws_source`: an AWS service source on the default bus (`aws.codepipeline`,
+  `aws.codebuild`, `aws.cloudwatch`, …), optionally narrowed by
+  `detail_types`.
+
+```hcl
+  connector_push = {
+    pagerduty    = { connection = "pagerduty", partner_event_source = "aws.partner/pagerduty.com/<account>/<name>" }
+    codepipeline = { aws_source = "aws.codepipeline", detail_types = ["CodePipeline Pipeline Execution State Change"] }
+  }
+```
+
+The runner's push consumer is not built yet (TIQ-694). Until it ships, the queue
+fills and messages expire after 4 days, so leave `connector_push` empty (the
+default) unless you are testing. The collector gets the queue URL as
+`TOKENIQ_CONNECTORS_PUSH_SQS_QUEUE_URL` (provisional name). Partner payloads can
+carry content such as titles; the consumer drops it, and it never leaves your
+account. Rule names are `<name_prefix>-connector-push-<source>` and must fit
+EventBridge's 64-character limit (validated). Events EventBridge cannot
+deliver are retried for an hour, then dead-lettered to the push DLQ.
+
+
+**Known limitation: omit unused attributes, don't set them to null.** Whether a connection has a secret or a KMS key is decided by whether `secret_arn` / `kms_key_arn` is *present*, so the ARN can be unknown at plan (a secret created in the same root). An explicit `null` is therefore rejected. A wrapper root whose own variable is typed (for example `map(object({ secret_arn = optional(string), … }))`) always passes `null` for unset attributes. Pass such connections through a `{ for k, v in var.x : k => { for a, val in v : a => val if val != null } }` filter, or use an untyped (`any`) variable.
 
 ## Key outputs
 
@@ -235,6 +369,9 @@ All off by default; each turns on with a flag plus its settings (see
 | `kiro_tenant_key_secret_arn` | Where the tenant key lives — read out-of-band |
 | `collector_ca_pem` | CA to distribute in self-signed mode (sensitive) |
 | `nlb_dns_name` | Raw NLB DNS name (stable across redeploys) |
+| `connectors_env` | The rendered `TOKENIQ_CONNECTORS` (secret ARNs only) |
+| `connector_egress_hosts` | API host per polling connection, for egress allowlists |
+| `connector_push_queue_url` | Connector push queue (empty unless `connector_push` is set) |
 | `gateway_redis_endpoint` | Bundled gateway Redis `host:port` (empty unless `gateway_redis_mode = "bundled"`) |
 
 ## Operational notes
@@ -252,5 +389,7 @@ All off by default; each turns on with a flag plus its settings (see
 
 ## Development
 
-CI runs `terraform fmt -check -recursive` and `terraform validate` on the
-root and every example. Run both locally before pushing.
+CI runs `terraform fmt -check -recursive`, `terraform validate` on the
+root and every example, and `terraform test` (plan-only tests under
+`tests/`, with the AWS provider mocked; no credentials needed). Run them
+locally before pushing.

@@ -32,3 +32,13 @@ output "data_service_cluster_arn" {
   description = "Dedicated EC2 ECS cluster the data-service runs on."
   value       = aws_ecs_cluster.data_service.arn
 }
+
+output "collector_connector_policy" {
+  description = "The collector task role's connector-secrets policy JSON (empty list when no connection polls)."
+  value       = aws_iam_role_policy.collector_connector_secrets[*].policy
+}
+
+output "collector_connector_push_policy" {
+  description = "The collector task role's connector-push queue policy JSON (empty list when push is off)."
+  value       = aws_iam_role_policy.collector_connector_push[*].policy
+}

@@ -182,3 +182,79 @@ resource "aws_iam_role_policy" "collector_store_apply" {
     ]
   })
 }
+
+# --- Connectors (TIQ-680) ---
+# The connector runner reads each connection's secret at runtime with the
+# task role (not via ECS secret injection: it re-reads on rotation and builds
+# a Secrets Manager client per ARN region). Exactly the configured ARNs, in
+# any region. Rotating own_oauth_app connections also get PutSecretValue and
+# UpdateSecretVersionStage: the runner writes the rotated refresh token under
+# a private stage label, then moves AWSCURRENT to it.
+# aws/secretsmanager-encrypted secrets need no KMS grant; a customer-managed
+# key is granted per key, only through Secrets Manager and only for the
+# connection's own secret (the SecretARN encryption context).
+
+locals {
+  # One KMS statement per key and access level.
+  connector_kms_statements = [
+    for g in values({
+      for grant in var.connector_kms_grants : "${grant.key_arn}|${grant.write}" => grant...
+      }) : {
+      Effect   = "Allow"
+      Action   = g[0].write ? ["kms:Decrypt", "kms:GenerateDataKey"] : ["kms:Decrypt"]
+      Resource = g[0].key_arn
+      Condition = {
+        StringEquals = {
+          "kms:ViaService"                  = "secretsmanager.${split(":", g[0].key_arn)[3]}.${local.dns_suffix}"
+          "kms:EncryptionContext:SecretARN" = sort(distinct([for x in g : x.secret_arn]))
+        }
+      }
+    }
+  ]
+}
+
+resource "aws_iam_role_policy" "collector_connector_secrets" {
+  count = var.connector_secrets_enabled ? 1 : 0
+
+  name = "connector-secrets"
+  role = aws_iam_role.collector_task.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = concat(
+      [
+        {
+          Effect   = "Allow"
+          Action   = "secretsmanager:GetSecretValue"
+          Resource = sort(var.connector_read_secret_arns)
+        }
+      ],
+      length(var.connector_write_secret_arns) == 0 ? [] : [
+        {
+          Effect   = "Allow"
+          Action   = ["secretsmanager:PutSecretValue", "secretsmanager:UpdateSecretVersionStage"]
+          Resource = sort(var.connector_write_secret_arns)
+        }
+      ],
+      local.connector_kms_statements,
+    )
+  })
+}
+
+resource "aws_iam_role_policy" "collector_connector_push" {
+  count = var.connector_push_enabled ? 1 : 0
+
+  name = "connector-push"
+  role = aws_iam_role.collector_task.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
+        Resource = var.connector_push_queue_arn
+      }
+    ]
+  })
+}

@@ -406,3 +406,58 @@ variable "export_identity_team_mode" {
     error_message = "export_identity_team_mode must be \"plaintext\" or \"pseudonymous\"."
   }
 }
+
+# --- Connectors (TIQ-680) ---
+# Rendered and validated by the root module (connectors.tf).
+
+variable "connectors_env" {
+  description = "TOKENIQ_CONNECTORS JSON for the collector's connector runner. Empty sets nothing."
+  type        = string
+  default     = ""
+}
+
+variable "connector_secrets_enabled" {
+  description = "Whether any polling connection has a secret (a plan-time flag: the ARNs may be unknown until apply). Gates the connector-secrets policy."
+  type        = bool
+  default     = false
+}
+
+variable "connector_read_secret_arns" {
+  description = "Secret ARNs of the polling connections: the collector task role gets secretsmanager:GetSecretValue on exactly these."
+  type        = list(string)
+  default     = []
+}
+
+variable "connector_write_secret_arns" {
+  description = "Secret ARNs of rotating own_oauth_app connections: the collector task role also gets secretsmanager:PutSecretValue and UpdateSecretVersionStage on these."
+  type        = list(string)
+  default     = []
+}
+
+variable "connector_kms_grants" {
+  description = "Customer-managed KMS keys of connection secrets: kms:Decrypt (and kms:GenerateDataKey when write) on key_arn, only through Secrets Manager for secret_arn."
+  type = list(object({
+    key_arn    = string
+    secret_arn = string
+    write      = bool
+  }))
+  default = []
+}
+
+variable "connector_push_enabled" {
+  description = "Whether the connector push queue exists (a plan-time flag: the queue URL and ARN are unknown until apply)."
+  type        = bool
+  default     = false
+}
+
+variable "connector_push_queue_url" {
+  description = "Connector push SQS queue URL (EventBridge push, TIQ-694 consumer). Empty disables."
+  type        = string
+  default     = ""
+}
+
+variable "connector_push_queue_arn" {
+  description = "Connector push SQS queue ARN for the collector consume grant."
+  type        = string
+  default     = ""
+}
