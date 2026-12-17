@@ -431,12 +431,14 @@ variable "connectors" {
   validation {
     condition = alltrue([for name, c in var.connectors :
       try(c.interval, null) == null || try(
-        can(regex("^([0-9]+h)?([0-9]+m)?([0-9]+s)?$", c.interval)) &&
-        (tonumber(try(regex("^([0-9]+)h", c.interval)[0], "0")) > 0 || tonumber(try(regex("([0-9]+)m", c.interval)[0], "0")) > 0),
+        can(regex("^([0-9]+h)?([0-9]+m)?([0-9]+s)?$", c.interval)) && c.interval != "" &&
+        (tonumber(try(regex("^([0-9]+)h", c.interval)[0], "0")) * 3600 +
+          tonumber(try(regex("([0-9]+)m", c.interval)[0], "0")) * 60 +
+        tonumber(try(regex("([0-9]+)s$", c.interval)[0], "0"))) >= 60,
         false
       )
     ])
-    error_message = "connectors: interval must be a duration of at least 1m in whole hours, minutes and seconds, such as \"15m\", \"1h\" or \"1h30m\"."
+    error_message = "connectors: interval must be a duration of at least 1m in whole hours, minutes and seconds, such as \"90s\", \"15m\", \"1h\" or \"1h30m\"."
   }
 
   validation {

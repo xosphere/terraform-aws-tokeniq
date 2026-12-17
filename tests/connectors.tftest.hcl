@@ -402,6 +402,16 @@ run "rejects_zero_minute_interval" {
   expect_failures = [var.connectors]
 }
 
+run "accepts_second_intervals_of_a_minute_or_more" {
+  command = plan
+  variables {
+    connectors = {
+      trello = { secret_arn = "arn:aws:secretsmanager:us-west-2:111122223333:secret:t-AbCdEf", interval = "60s" }
+      linear = { connector = "linear", secret_arn = "arn:aws:secretsmanager:us-west-2:111122223333:secret:l-AbCdEf", interval = "90s" }
+    }
+  }
+}
+
 run "accepts_minute_intervals_and_null_enabled" {
   command = plan
   variables {

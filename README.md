@@ -357,6 +357,9 @@ account. Rule names are `<name_prefix>-connector-push-<source>` and must fit
 EventBridge's 64-character limit (validated). Events EventBridge cannot
 deliver are retried for an hour, then dead-lettered to the push DLQ.
 
+
+**Known limitation: omit unused attributes, don't set them to null.** Whether a connection has a secret or a KMS key is decided by whether `secret_arn` / `kms_key_arn` is *present*, so the ARN can be unknown at plan (a secret created in the same root). An explicit `null` is therefore rejected. A wrapper root whose own variable is typed (for example `map(object({ secret_arn = optional(string), … }))`) always passes `null` for unset attributes. Pass such connections through a `{ for k, v in var.x : k => { for a, val in v : a => val if val != null } }` filter, or use an untyped (`any`) variable.
+
 ## Key outputs
 
 | Output | Purpose |
