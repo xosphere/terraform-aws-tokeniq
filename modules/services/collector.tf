@@ -60,6 +60,14 @@ locals {
     { name = "TOKENIQ_GIT_POLL_INTERVAL", value = var.git_poll_interval },
   ] : []
 
+  # Connector runner (TIQ-677/TIQ-680): the connections map as JSON. It holds
+  # secret ARNs, never secret values. The push queue URL is provisional: the
+  # runner's consumer (TIQ-694) has not shipped, and the collector ignores it.
+  collector_connectors_environment = concat(
+    var.connectors_env == "" ? [] : [{ name = "TOKENIQ_CONNECTORS", value = var.connectors_env }],
+    !var.connector_push_enabled ? [] : [{ name = "TOKENIQ_CONNECTORS_PUSH_SQS_QUEUE_URL", value = var.connector_push_queue_url }],
+  )
+
   collector_poll_secrets = var.git_github_backfill_enabled ? [
     { name = "TOKENIQ_GIT_GITHUB_APP_PRIVATE_KEY", valueFrom = var.git_github_app_private_key_secret_arn },
   ] : []
@@ -115,6 +123,7 @@ resource "aws_ecs_task_definition" "collector" {
         local.collector_litellm_intake_environment,
         local.collector_codecommit_intake_environment,
         local.collector_poll_environment,
+        local.collector_connectors_environment,
       )
 
       secrets = concat(

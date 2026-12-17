@@ -300,6 +300,195 @@ variable "codecommit_read_role_arn" {
   default     = ""
 }
 
+# --- Connectors (TIQ-680) ---
+# Third-party connections the collector's connector runner polls
+# (tokeniq-platform pkg/connector). Credentials are customer-owned (ruling D1):
+# each connection names its own Secrets Manager secret by ARN, and the module
+# never reads or stores a value. See README "Connectors".
+
+variable "connectors" {
+  description = <<-EOT
+    Connections the collector's connector runner polls, keyed by connection name
+    (^[a-z][a-z0-9_]{0,31}$; the connector key unless `connector` is set). Each value is
+    an object with these attributes, all optional:
+      connector             = connector key when the name differs (two Jira sites: jira_eu, jira_us)
+      enabled               = bool, default true
+      secret_arn            = full Secrets Manager ARN (with its 6-character suffix) of the
+                              connection's secret; any region
+      kms_key_arn           = the secret's customer-managed KMS key ARN (omit for aws/secretsmanager)
+      base_url              = https API root override (self-hosted or per-site instances)
+      settings              = the connector's settings: each value a string, a list of strings
+                              or a map of strings (Trello: boards = [...], list_states = {...})
+      interval              = poll interval, a Go duration of at least 1m (runner default when unset)
+      rotate_refresh_token  = bool, default false: grants secretsmanager:PutSecretValue on the
+                              secret, for own_oauth_app connections whose refresh tokens rotate
+      role_arn, external_id = iam_role identity (instead of secret_arn)
+      audience, service_account_email = wif identity (instead of secret_arn)
+    An enabled connection needs secret_arn or an identity. Identity-only connections are
+    validated but left out of the runner's config until it supports identities (TIQ-710).
+    The type is `any` because settings mix strings, lists and maps; every attribute is
+    checked below and unknown attributes are rejected.
+  EOT
+  type        = any
+  default     = {}
+  nullable    = false
+
+  validation {
+    condition     = alltrue([for name, c in var.connectors : can(keys(c))])
+    error_message = "connectors: each connection must be an object."
+  }
+
+  validation {
+    condition     = alltrue([for name, c in var.connectors : can(regex("^[a-z][a-z0-9_]{0,31}$", name))])
+    error_message = "connectors: connection names must match ^[a-z][a-z0-9_]{0,31}$ (lower-case letters, digits, underscores)."
+  }
+
+  validation {
+    condition = alltrue([for name, c in var.connectors : try(length(setsubtract(keys(c), [
+      "connector", "enabled", "secret_arn", "kms_key_arn", "base_url", "settings", "interval",
+      "rotate_refresh_token", "role_arn", "external_id", "audience", "service_account_email",
+    ])) == 0, false)])
+    error_message = "connectors: unknown attribute. Allowed: connector, enabled, secret_arn, kms_key_arn, base_url, settings, interval, rotate_refresh_token, role_arn, external_id, audience, service_account_email."
+  }
+
+  validation {
+    condition = alltrue([for name, c in var.connectors :
+      try(c.connector, null) == null || can(regex("^[a-z][a-z0-9_]{0,31}$", c.connector))
+    ])
+    error_message = "connectors: connector must be a connector key matching ^[a-z][a-z0-9_]{0,31}$."
+  }
+
+  validation {
+    condition = alltrue([for name, c in var.connectors :
+      can(tobool(try(c.enabled, true))) && can(tobool(try(c.rotate_refresh_token, false)))
+    ])
+    error_message = "connectors: enabled and rotate_refresh_token must be booleans."
+  }
+
+  validation {
+    condition = alltrue([for name, c in var.connectors :
+      try(c.secret_arn, null) == null || can(regex("^arn:aws(-[a-z]+)*:secretsmanager:[a-z]{2}(-[a-z]+)+-[0-9]:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$", c.secret_arn))
+    ])
+    error_message = "connectors: secret_arn must be a full Secrets Manager secret ARN, including the 6-character suffix AWS appends to the name (aws secretsmanager describe-secret --secret-id <name> --query ARN)."
+  }
+
+  validation {
+    condition = alltrue([for name, c in var.connectors :
+      !try(tobool(try(c.enabled, true)), true) ||
+      try(c.secret_arn, null) != null ||
+      try(c.role_arn, null) != null ||
+      (try(c.audience, null) != null && try(c.service_account_email, null) != null)
+    ])
+    error_message = "connectors: an enabled connection needs secret_arn, role_arn, or audience with service_account_email."
+  }
+
+  validation {
+    condition = alltrue([for name, c in var.connectors :
+      !try(tobool(try(c.rotate_refresh_token, false)), false) || try(c.secret_arn, null) != null
+    ])
+    error_message = "connectors: rotate_refresh_token requires secret_arn (the runner writes the rotated refresh token back to that secret)."
+  }
+
+  validation {
+    condition = alltrue([for name, c in var.connectors :
+      try(c.kms_key_arn, null) == null || try(
+        can(regex("^arn:aws(-[a-z]+)*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$", c.kms_key_arn)) &&
+        split(":", c.kms_key_arn)[3] == split(":", c.secret_arn)[3],
+        false
+      )
+    ])
+    error_message = "connectors: kms_key_arn must be a KMS key ARN (arn:...:kms:<region>:<account>:key/<id>, not an alias) in the same region as secret_arn, which it requires."
+  }
+
+  validation {
+    condition = alltrue([for name, c in var.connectors :
+      try(c.base_url, null) == null || can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^\\s]*)?$", c.base_url))
+    ])
+    error_message = "connectors: base_url must be an https URL."
+  }
+
+  validation {
+    condition = alltrue([for name, c in var.connectors :
+      try(c.interval, null) == null || can(regex("^([0-9]+(\\.[0-9]+)?(h|m|s))+$", c.interval))
+    ])
+    error_message = "connectors: interval must be a Go duration such as \"15m\" or \"1h30m\" (the runner requires at least 1m)."
+  }
+
+  validation {
+    condition = alltrue([for name, c in var.connectors :
+      try(c.settings, null) == null || try(alltrue([for k, v in c.settings :
+        v != null && (
+          can(tostring(v)) ||
+          try(alltrue([for e in tolist(v) : e != null && can(tostring(e))]), false) ||
+          try(alltrue([for e in values(tomap(v)) : e != null && can(tostring(e))]), false)
+        )
+      ]), false)
+    ])
+    error_message = "connectors: settings must be an object whose values are strings, lists of strings or maps of strings."
+  }
+
+  validation {
+    condition = alltrue([for name, c in var.connectors :
+      (try(c.role_arn, null) == null || can(regex("^arn:aws(-[a-z]+)*:iam::[0-9]{12}:role/.+$", c.role_arn))) &&
+      (try(c.external_id, null) == null || try(c.role_arn, null) != null) &&
+      ((try(c.audience, null) == null) == (try(c.service_account_email, null) == null)) &&
+      (try(c.service_account_email, null) == null || can(regex("^[^@\\s]+@[^@\\s]+$", c.service_account_email)))
+    ])
+    error_message = "connectors: role_arn must be an IAM role ARN and external_id needs role_arn; audience and service_account_email (an email) go together."
+  }
+}
+
+variable "connector_push" {
+  description = <<-EOT
+    Optional EventBridge push for connectors (ruling F2), keyed by source name
+    (^[a-z][a-z0-9_]{0,31}$). Each source is an EventBridge rule routing to one connector push
+    SQS queue the collector may read. Set exactly one of:
+      partner_event_source = an EventBridge partner event source name (aws.partner/...); the module
+                             creates its partner event bus unless create_partner_event_bus = false
+                             (the bus already exists, named after the source)
+      aws_source           = an AWS service source on the default bus (aws.codepipeline, aws.cloudwatch, ...)
+    detail_types optionally narrows the rule. connection names the connection the events reconcile.
+    Empty (the default) creates nothing. The runner's consumer is not built yet (TIQ-694): the queue
+    fills (4-day retention) but is not read until then. Partner payloads can carry content; the
+    consumer drops it and it never leaves the account.
+  EOT
+  type = map(object({
+    connection               = optional(string)
+    partner_event_source     = optional(string)
+    create_partner_event_bus = optional(bool, true)
+    aws_source               = optional(string)
+    detail_types             = optional(list(string), [])
+  }))
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = alltrue([for k, s in var.connector_push : can(regex("^[a-z][a-z0-9_]{0,31}$", k))])
+    error_message = "connector_push: source names must match ^[a-z][a-z0-9_]{0,31}$."
+  }
+
+  validation {
+    condition = alltrue([for k, s in var.connector_push :
+      (s.partner_event_source == null) != (s.aws_source == null)
+    ])
+    error_message = "connector_push: set exactly one of partner_event_source or aws_source per source."
+  }
+
+  validation {
+    condition = alltrue([for k, s in var.connector_push :
+      s.partner_event_source == null || can(regex("^aws\\.partner/[A-Za-z0-9._/-]+$", s.partner_event_source))
+    ])
+    error_message = "connector_push: partner_event_source must be a partner event source name (aws.partner/<partner>/...)."
+  }
+
+  validation {
+    condition = alltrue([for k, s in var.connector_push :
+      s.aws_source == null || can(regex("^aws\\.[a-z0-9.-]+$", s.aws_source)) && !startswith(coalesce(s.aws_source, "x"), "aws.partner")
+    ])
+    error_message = "connector_push: aws_source must be an AWS service event source such as aws.codepipeline (partner sources go in partner_event_source)."
+  }
+}
+
 # --- Session analyzer ---
 
 variable "session_analyzer_enabled" {

@@ -162,6 +162,15 @@ module "services" {
   export_tenant_key_secret_arn = var.export_tenant_key_secret_arn
   export_identity_user_mode    = var.export_identity_user_mode
   export_identity_team_mode    = var.export_identity_team_mode
+
+  # Connectors (connectors.tf).
+  connectors_env              = local.connectors_env
+  connector_read_secret_arns  = local.connector_read_secret_arns
+  connector_write_secret_arns = local.connector_write_secret_arns
+  connector_kms_grants        = local.connector_kms_grants
+  connector_push_enabled      = length(var.connector_push) > 0
+  connector_push_queue_url    = length(var.connector_push) > 0 ? module.connector_push[0].queue_url : ""
+  connector_push_queue_arn    = length(var.connector_push) > 0 ? module.connector_push[0].queue_arn : ""
 }
 
 module "gateway" {

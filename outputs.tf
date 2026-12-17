@@ -78,3 +78,23 @@ output "gateway_admin_token_secret_arn" {
   description = "Secrets Manager ARN of the gateway admin console token. Empty when the gateway is disabled."
   value       = var.gateway_enabled ? module.gateway[0].admin_token_secret_arn : ""
 }
+
+output "connectors_env" {
+  description = "The TOKENIQ_CONNECTORS JSON rendered for the collector (secret ARNs, never secret values). Empty when no connectors are configured."
+  value       = local.connectors_env
+}
+
+output "connector_egress_hosts" {
+  description = "API host each polling connection calls (base_url host, else the built-in connector's default). Allow these through any egress proxy or firewall in front of the collector; empty means the module knows no default (see README)."
+  value       = local.connector_egress_hosts
+}
+
+output "connector_push_queue_url" {
+  description = "Connector push SQS queue URL. Empty unless connector_push is set."
+  value       = length(var.connector_push) > 0 ? module.connector_push[0].queue_url : ""
+}
+
+output "connector_push_partner_event_bus_arns" {
+  description = "Partner event buses created for connector_push partner sources, keyed by source name."
+  value       = length(var.connector_push) > 0 ? module.connector_push[0].partner_event_bus_arns : {}
+}

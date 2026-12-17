@@ -1,0 +1,138 @@
+# --- Connectors (TIQ-680) ---
+# Renders var.connectors to the collector's TOKENIQ_CONNECTORS env in the
+# runner's ConnectionConfig shape (tokeniq-platform pkg/connector/config.go),
+# and derives the secret ARNs the collector task role may read or write.
+#
+# The runner decodes TOKENIQ_CONNECTORS with DisallowUnknownFields, and the
+# collector refuses to start on an unknown field, an unknown connector key, or
+# an enabled connection without secret_arn. So only the fields it accepts
+# today are rendered: connector, enabled, secret_arn, base_url, interval and
+# settings. kms_key_arn and rotate_refresh_token drive IAM only.
+
+locals {
+  # Identity auth (role_arn / external_id / audience / service_account_email)
+  # is not in the runner's ConnectionConfig yet (TIQ-710). Until it is, the
+  # identity fields are not rendered and identity-only connections are left
+  # out of TOKENIQ_CONNECTORS: the runner rejects a connection without
+  # secret_arn when enabled, and a connector key it lacks (cloudwatch,
+  # aws_codepipeline) even when disabled, and either stops the collector
+  # starting. Flip this when the runner accepts the fields.
+  connectors_runner_identity = false
+
+  # Normalised connections: every attribute present, typed, null when unset.
+  connections = {
+    for name, c in var.connectors : name => {
+      connector             = try(c.connector, null)
+      enabled               = tobool(try(c.enabled, true))
+      secret_arn            = try(c.secret_arn, null)
+      kms_key_arn           = try(c.kms_key_arn, null)
+      base_url              = try(c.base_url, null)
+      interval              = try(c.interval, null)
+      rotate_refresh_token  = tobool(try(c.rotate_refresh_token, false))
+      role_arn              = try(c.role_arn, null)
+      external_id           = try(c.external_id, null)
+      audience              = try(c.audience, null)
+      service_account_email = try(c.service_account_email, null)
+      identity_only         = try(c.secret_arn, null) == null
+    }
+  }
+
+  # Settings as JSON objects. Each value is a string, a list of strings or a
+  # map of strings; numbers and bools are sent as strings (the runner's
+  # settings are string-typed). Built per value as JSON text because a
+  # Terraform conditional cannot return different types.
+  connection_settings = {
+    for name, c in var.connectors : name => jsondecode(
+      length(try(c.settings, {})) == 0 ? "{}" : "{${join(",", [
+        for k, v in c.settings : "${jsonencode(k)}:${can(tostring(v)) ? jsonencode(tostring(v)) : can(tolist(v)) ? jsonencode([for e in v : tostring(e)]) : jsonencode({ for mk, e in v : mk => tostring(e) })}"
+      ])}}"
+    )
+  }
+
+  # A connection the runner can run: enabled, and with a secret unless the
+  # runner takes identities.
+  connection_runs = {
+    for name, c in local.connections : name => c.enabled && (!c.identity_only || local.connectors_runner_identity)
+  }
+
+  connectors_rendered = {
+    for name, c in local.connections : name => merge(
+      { enabled = local.connection_runs[name] },
+      c.connector == null ? {} : { connector = c.connector },
+      c.secret_arn == null ? {} : { secret_arn = c.secret_arn },
+      c.base_url == null ? {} : { base_url = c.base_url },
+      c.interval == null ? {} : { interval = c.interval },
+      length(local.connection_settings[name]) == 0 ? {} : { settings = local.connection_settings[name] },
+      local.connectors_runner_identity ? {
+        for k, v in {
+          role_arn              = c.role_arn
+          external_id           = c.external_id
+          audience              = c.audience
+          service_account_email = c.service_account_email
+        } : k => v if v != null
+      } : {},
+    ) if !c.identity_only || local.connectors_runner_identity
+  }
+
+  # Empty when nothing is configured: the collector then gets no
+  # TOKENIQ_CONNECTORS at all (it requires the data service when it is set).
+  connectors_env = length(local.connectors_rendered) == 0 ? "" : jsonencode(local.connectors_rendered)
+
+  # IAM inputs: only connections that will poll read their secret, and only
+  # rotating own_oauth_app connections may write it.
+  connector_read_secret_arns = sort(distinct([
+    for name, c in local.connections : c.secret_arn if local.connection_runs[name] && c.secret_arn != null
+  ]))
+  connector_write_secret_arns = sort(distinct([
+    for name, c in local.connections : c.secret_arn if local.connection_runs[name] && c.secret_arn != null && c.rotate_refresh_token
+  ]))
+  connector_kms_grants = [
+    for name, c in local.connections : {
+      key_arn    = c.kms_key_arn
+      secret_arn = c.secret_arn
+      write      = c.rotate_refresh_token
+    } if local.connection_runs[name] && c.kms_key_arn != null
+  ]
+
+  # Hosts the collector calls per running connection: the base_url host, else
+  # the built-in connector's default API root (tokeniq-platform
+  # pkg/connectors/specs). Connectors not listed here have no default the
+  # module knows; set base_url or see the README egress table.
+  connector_default_hosts = {
+    trello = "api.trello.com"
+    linear = "api.linear.app"
+  }
+  connector_egress_hosts = {
+    for name, c in local.connections : name => (
+      c.base_url != null ? regex("^https://([^/:]+)", c.base_url)[0] : lookup(local.connector_default_hosts, coalesce(c.connector, name), "")
+    ) if local.connection_runs[name]
+  }
+}
+
+module "connector_push" {
+  count  = length(var.connector_push) > 0 ? 1 : 0
+  source = "./modules/connector-push"
+
+  name_prefix = var.name_prefix
+  sources     = var.connector_push
+}
+
+# Identity-only connections wait for the runner (TIQ-710).
+check "connectors_identity_pending" {
+  assert {
+    condition = local.connectors_runner_identity || length([
+      for name, c in local.connections : name if c.enabled && c.identity_only
+    ]) == 0
+    error_message = "connectors: ${join(", ", [for name, c in local.connections : name if c.enabled && c.identity_only])} authenticate by identity (role_arn / audience), which the connector runner does not support yet (TIQ-710); they are left out of TOKENIQ_CONNECTORS until it does."
+  }
+}
+
+# A push source should name a configured connection.
+check "connector_push_connections" {
+  assert {
+    condition = alltrue([
+      for k, s in var.connector_push : s.connection == null || contains(keys(var.connectors), coalesce(s.connection, "-"))
+    ])
+    error_message = "connector_push: connection must name a key of connectors."
+  }
+}
