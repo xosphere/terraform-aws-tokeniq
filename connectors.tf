@@ -142,18 +142,55 @@ locals {
     } if local.connection_runs[name] && c.has_secret && c.has_kms_key
   ]
 
-  # Hosts the collector calls per running connection: the base_url host, else
-  # the built-in connector's default API root (tokeniq-platform
-  # pkg/connectors/specs). Connectors not listed here have no default the
-  # module knows; set base_url or see the README egress table.
+  # Hosts the collector calls per running connection, as the runner picks its
+  # API root (tokeniq-platform pkg/connectors/specs, Spec.BaseURLFor):
+  #   - zendesk and salesforce build the host from a setting (base_url_host)
+  #     and refuse a base_url override: <subdomain>.zendesk.com and
+  #     <my_domain>.my.salesforce.com (my_domain may be acme--dev.sandbox).
+  #     Both settings are lower-cased by the runner.
+  #   - otherwise the base_url host, when set;
+  #   - datadog picks api.<site> from its site setting (base_url_by);
+  #   - else the connector's default API root.
+  # Connectors not listed have no default the module knows (empty): set
+  # base_url or see the README egress table. Token and auth hosts other than
+  # the API host (salesforce login_url, Atlassian or Google OAuth) are in the
+  # README only.
   connector_default_hosts = {
-    trello = "api.trello.com"
-    linear = "api.linear.app"
-    github = "api.github.com"
+    datadog                 = "api.datadoghq.com"
+    docusign                = "www.docusign.net"
+    github                  = "api.github.com"
+    google_drive            = "www.googleapis.com"
+    hubspot                 = "api.hubapi.com"
+    jira                    = "api.atlassian.com"
+    jira_service_management = "api.atlassian.com"
+    linear                  = "api.linear.app"
+    pagerduty               = "api.pagerduty.com"
+    trello                  = "api.trello.com"
+  }
+  connector_setting_hosts = {
+    zendesk    = { setting = "subdomain", suffix = ".zendesk.com" }
+    salesforce = { setting = "my_domain", suffix = ".my.salesforce.com" }
+  }
+  connector_types = {
+    for name, c in local.connections : name => coalesce(c.connector, name)
+  }
+  # The setting a host is built from, lower-cased; "" when unset (the runner
+  # then refuses the connection) or when the connector builds no host.
+  connector_host_settings = {
+    for name, t in local.connector_types : name => (
+      contains(keys(local.connector_setting_hosts), t)
+      ? lower(try(tostring(local.connection_settings[name][local.connector_setting_hosts[t].setting]), ""))
+      : ""
+    )
   }
   connector_egress_hosts = {
     for name, c in local.connections : name => (
-      c.base_url != null ? regex("^https://([^/:]+)", c.base_url)[0] : lookup(local.connector_default_hosts, coalesce(c.connector, name), "")
+      contains(keys(local.connector_setting_hosts), local.connector_types[name]) ? (
+        local.connector_host_settings[name] == "" ? "" : "${local.connector_host_settings[name]}${local.connector_setting_hosts[local.connector_types[name]].suffix}"
+      ) :
+      c.base_url != null ? regex("^https://([^/:]+)", c.base_url)[0] :
+      local.connector_types[name] == "datadog" && try(tostring(local.connection_settings[name].site), "") != "" ? "api.${local.connection_settings[name].site}" :
+      lookup(local.connector_default_hosts, local.connector_types[name], "")
     ) if local.connection_runs[name]
   }
 }
@@ -185,5 +222,17 @@ check "connector_push_connections" {
       for k, s in var.connector_push : s.connection == null || contains(keys(local.connectors_all), coalesce(s.connection, "-"))
     ])
     error_message = "connector_push: connection must name a key of connectors."
+  }
+}
+
+# zendesk and salesforce build their host from a setting and the runner
+# refuses a base_url override (the connection reports invalid_config).
+check "connectors_setting_hosts" {
+  assert {
+    condition = length([
+      for name, c in local.connections : name
+      if local.connection_runs[name] && contains(keys(local.connector_setting_hosts), local.connector_types[name]) && (c.base_url != null || local.connector_host_settings[name] == "")
+    ]) == 0
+    error_message = "connectors: ${join(", ", [for name, c in local.connections : name if local.connection_runs[name] && contains(keys(local.connector_setting_hosts), local.connector_types[name]) && (c.base_url != null || local.connector_host_settings[name] == "")])} build their host from a setting (zendesk: subdomain, salesforce: my_domain): set it, and remove base_url, which the runner refuses."
   }
 }

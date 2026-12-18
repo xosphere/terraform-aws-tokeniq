@@ -360,21 +360,32 @@ it. The execution role's grant is unchanged. It doesn't need
 The collector's security group allows all outbound traffic, so nothing in the
 module needs to change. If an egress proxy or firewall sits in front of your
 private subnets, allow the API host of each connection (output
-`connector_egress_hosts`) and Secrets Manager in each secret's region
-(`secretsmanager.<region>.amazonaws.com`, or a VPC endpoint).
+`connector_egress_hosts`), any token host the table lists, and Secrets Manager
+in each secret's region (`secretsmanager.<region>.amazonaws.com`, or a VPC
+endpoint).
+
+The output follows the connection's settings the way the connector runner
+does: `zendesk` and `salesforce` build the host from a setting (and refuse a
+`base_url`), `datadog` picks it from `site`, and every other connector uses its
+`base_url` host when set, else its default. It holds one host per connection:
+the token hosts below are not in it. It is empty for a connector the module
+knows no host for, and for a `zendesk` or `salesforce` connection without its
+host setting (a check warns about that, and about a `base_url` on either).
 
 | Connector | Hosts |
 |---|---|
-| `trello` (built in) | `api.trello.com` |
-| `linear` (built in) | `api.linear.app` |
-| `jira`, `jira_service_management` (planned) | `api.atlassian.com`; `auth.atlassian.com` for OAuth (3LO) |
-| `github` (TIQ-683) | `api.github.com`, or your GitHub Enterprise Server `base_url` |
+| `trello` | `api.trello.com` |
+| `linear` | `api.linear.app` |
+| `jira`, `jira_service_management` | `api.atlassian.com`, or your site (`<site>.atlassian.net`) as `base_url` for a classic API token; `auth.atlassian.com` for OAuth (`own_oauth_app`) |
+| `github` | `api.github.com`, or your GitHub Enterprise Server `base_url` |
 | `gitlab` (planned) | `gitlab.com`, or your self-managed `base_url` |
-| `pagerduty` (planned) | `api.pagerduty.com` (EU: `api.eu.pagerduty.com`); `identity.pagerduty.com` for OAuth |
-| `datadog` (planned) | `api.<site>` (`api.datadoghq.com`, `api.datadoghq.eu`, …) |
-| `zendesk` (planned) | `<subdomain>.zendesk.com` |
-| `salesforce` (planned) | `login.salesforce.com` and your `<instance>.my.salesforce.com`; static NAT IPs if your org restricts login IPs |
-| `hubspot` (planned) | `api.hubapi.com` |
+| `pagerduty` | `api.pagerduty.com`, or `api.eu.pagerduty.com` as `base_url` for the EU service region |
+| `datadog` | `api.<site>` from the `site` setting (`api.datadoghq.com` by default, `api.datadoghq.eu`, `api.us3.datadoghq.com`, …) |
+| `zendesk` | `<subdomain>.zendesk.com`, from the `subdomain` setting |
+| `salesforce` (TIQ-689) | `<my_domain>.my.salesforce.com`, from the `my_domain` setting (`acme--dev.sandbox.my.salesforce.com` for `my_domain = "acme--dev.sandbox"`). The token endpoint is the same host unless the secret's optional `login_url` names `https://login.salesforce.com` or `https://test.salesforce.com`: then allow that host too. The module can't read the secret, so that host is never in the output. Add your NAT IPs to the integration user's allowed IP ranges if your org restricts login IPs. |
+| `hubspot` | `api.hubapi.com` |
+| `google_drive` | `www.googleapis.com` and `drive.googleapis.com`; `oauth2.googleapis.com` for the token |
+| `docusign` | your account's base URI host as `base_url` (`na3.docusign.net`, `eu.docusign.net`, …; default `www.docusign.net`); `account.docusign.com` (or `account-d.docusign.com`, the `auth_server` setting) for the token |
 | `cloudwatch`, `aws_codepipeline` (planned) | AWS service endpoints in the target region (role-based) |
 
 ### Push (optional)
