@@ -85,7 +85,7 @@ output "connectors_env" {
 }
 
 output "connector_egress_hosts" {
-  description = "API host each polling connection calls (base_url host, else the built-in connector's default). Allow these through any egress proxy or firewall in front of the collector; empty means the module knows no default (see README)."
+  description = "API host each polling connection calls, as the connector runner picks it: from the subdomain (zendesk) or my_domain (salesforce) setting, else the base_url host, else the site setting (datadog), else the connector's default. Allow these through any egress proxy or firewall in front of the collector, with the token hosts the README lists; empty means the module knows no host (see README)."
   value       = local.connector_egress_hosts
 }
 
