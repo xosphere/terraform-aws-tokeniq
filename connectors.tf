@@ -10,6 +10,42 @@
 # settings. kms_key_arn and rotate_refresh_token drive IAM only.
 
 locals {
+  # The optional `github` connection from the git collector's GitHub App
+  # (var.github_connector, TIQ-748): the App's key secret and App ID, so the
+  # runner reads the same secret with the task role. The ECS execution role's
+  # read of that secret (git backfill) is unrelated and unchanged. Empty when
+  # off, so existing plans don't change.
+  github_connection = {
+    for name, c in {
+      github = merge(
+        {
+          secret_arn = var.git_github_app_private_key_secret_arn
+          settings = merge(
+            { org = var.github_connector.org, app_id = var.git_github_app_id },
+            {
+              for k, v in {
+                repos                   = var.github_connector.repos
+                environments            = var.github_connector.environments
+                production_environments = var.github_connector.production_environments
+                change_failure          = var.github_connector.change_failure
+                backfill_from           = var.github_connector.backfill_from
+              } : k => v if v != null
+            },
+          )
+        },
+        { for k, v in {
+          kms_key_arn = var.github_connector.kms_key_arn
+          base_url    = var.github_connector.base_url
+          interval    = var.github_connector.interval
+        } : k => v if v != null },
+      )
+    } : name => c if var.github_connector.enabled
+  }
+
+  # Every connection: var.connectors plus the github_connector one (the
+  # variable rejects both naming github).
+  connectors_all = merge(var.connectors, local.github_connection)
+
   # Identity auth (role_arn / external_id / audience / service_account_email)
   # is not in the runner's ConnectionConfig yet (TIQ-710). Until it is, the
   # identity fields are not rendered and identity-only connections are left
@@ -26,7 +62,7 @@ locals {
   # filter below must still be known. Explicit nulls are rejected by the
   # variable's validation. enabled = null means the default.
   connections = {
-    for name, c in var.connectors : name => {
+    for name, c in local.connectors_all : name => {
       connector             = try(c.connector, null)
       enabled               = tobool(try(coalesce(c.enabled, true), true))
       has_secret            = contains(keys(c), "secret_arn")
@@ -49,7 +85,7 @@ locals {
   # settings are string-typed). Built per value as JSON text because a
   # Terraform conditional cannot return different types.
   connection_settings = {
-    for name, c in var.connectors : name => jsondecode(
+    for name, c in local.connectors_all : name => jsondecode(
       length(try(c.settings, {})) == 0 ? "{}" : "{${join(",", [
         for k, v in c.settings : "${jsonencode(k)}:${can(tostring(v)) ? jsonencode(tostring(v)) : can(tolist(v)) ? jsonencode([for e in v : tostring(e)]) : jsonencode({ for mk, e in v : mk => tostring(e) })}"
       ])}}"
@@ -113,6 +149,7 @@ locals {
   connector_default_hosts = {
     trello = "api.trello.com"
     linear = "api.linear.app"
+    github = "api.github.com"
   }
   connector_egress_hosts = {
     for name, c in local.connections : name => (
@@ -145,7 +182,7 @@ check "connectors_identity_pending" {
 check "connector_push_connections" {
   assert {
     condition = alltrue([
-      for k, s in var.connector_push : s.connection == null || contains(keys(var.connectors), coalesce(s.connection, "-"))
+      for k, s in var.connector_push : s.connection == null || contains(keys(local.connectors_all), coalesce(s.connection, "-"))
     ])
     error_message = "connector_push: connection must name a key of connectors."
   }

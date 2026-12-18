@@ -465,6 +465,101 @@ variable "connectors" {
   }
 }
 
+# The GitHub connector (TIQ-683) reuses the git collector's GitHub App: the
+# same key secret (git_github_app_private_key_secret_arn) and App ID
+# (git_github_app_id). Enabling this adds a `github` connection to the
+# connectors above, so the task role gets the same per-secret grants.
+variable "github_connector" {
+  description = <<-EOT
+    Optional `github` connection built from the git collector's GitHub App
+    (git_github_app_id and git_github_app_private_key_secret_arn), so the connector
+    runner reuses the App's key secret. Off by default. Attributes, all optional:
+      enabled                 = bool, default false
+      org                     = the organization login (github.com/<org>); required when enabled
+      kms_key_arn             = the key secret's customer-managed KMS key ARN (omit for aws/secretsmanager)
+      base_url                = GitHub Enterprise Server API root, https://<host>/api/v3
+      interval                = poll interval of at least 1m, e.g. "15m" (runner default when unset)
+      repos                   = full names (owner/name) to read; unset reads every repository of the installation
+      environments            = deployment environments to read; unset reads all
+      production_environments = environments that count in DORA (runner default: production, prod)
+      change_failure          = statuses that count as a failed change (runner default: failure, error)
+      backfill_from           = first-poll start, YYYY-MM-DDTHH:MM:SSZ (runner default: 13 months back)
+    Mutually exclusive with a `github` key in connectors.
+  EOT
+  type = object({
+    enabled                 = optional(bool, false)
+    org                     = optional(string)
+    kms_key_arn             = optional(string)
+    base_url                = optional(string)
+    interval                = optional(string)
+    repos                   = optional(list(string))
+    environments            = optional(list(string))
+    production_environments = optional(list(string))
+    change_failure          = optional(list(string))
+    backfill_from           = optional(string)
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = !var.github_connector.enabled || try(var.github_connector.org != "" && var.github_connector.org != null, false)
+    error_message = "github_connector: org (the GitHub organization login) is required when enabled."
+  }
+
+  validation {
+    condition     = !var.github_connector.enabled || can(regex("^[0-9]+$", var.git_github_app_id))
+    error_message = "github_connector: requires git_github_app_id, the GitHub App's numeric ID."
+  }
+
+  validation {
+    condition = !var.github_connector.enabled || try(
+      can(regex("^arn:aws(-[a-z]+)*:secretsmanager:[a-z]{2}(-[a-z]+)+-[0-9]:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$", var.git_github_app_private_key_secret_arn)) &&
+      split(":", var.git_github_app_private_key_secret_arn)[1] == data.aws_partition.current.partition,
+      false
+    )
+    error_message = "github_connector: requires git_github_app_private_key_secret_arn as a full Secrets Manager ARN in this partition, including the 6-character suffix (aws secretsmanager describe-secret --secret-id <name> --query ARN): the connector runner reads it with the task role, which is granted that exact ARN."
+  }
+
+  validation {
+    condition     = !var.github_connector.enabled || !contains(keys(var.connectors), "github")
+    error_message = "github_connector: connectors already has a github connection; use one or the other."
+  }
+
+  validation {
+    condition = var.github_connector.kms_key_arn == null || try(
+      can(regex("^arn:aws(-[a-z]+)*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$", var.github_connector.kms_key_arn)) &&
+      split(":", var.github_connector.kms_key_arn)[1] == data.aws_partition.current.partition &&
+      split(":", var.github_connector.kms_key_arn)[3] == split(":", var.git_github_app_private_key_secret_arn)[3],
+      false
+    )
+    error_message = "github_connector: kms_key_arn must be a KMS key ARN (arn:...:kms:<region>:<account>:key/<id>, not an alias) in this partition and in the same region as git_github_app_private_key_secret_arn."
+  }
+
+  validation {
+    condition     = var.github_connector.base_url == null || can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^\\s]*)?$", var.github_connector.base_url))
+    error_message = "github_connector: base_url must be an https URL (GitHub Enterprise Server: https://<host>/api/v3)."
+  }
+
+  validation {
+    condition = var.github_connector.interval == null || try(
+      can(regex("^([0-9]+h)?([0-9]+m)?([0-9]+s)?$", var.github_connector.interval)) && var.github_connector.interval != "" &&
+      (tonumber(try(regex("^([0-9]+)h", var.github_connector.interval)[0], "0")) * 3600 +
+        tonumber(try(regex("([0-9]+)m", var.github_connector.interval)[0], "0")) * 60 +
+      tonumber(try(regex("([0-9]+)s$", var.github_connector.interval)[0], "0"))) >= 60,
+      false
+    )
+    error_message = "github_connector: interval must be a duration of at least 1m in whole hours, minutes and seconds, such as \"15m\" or \"1h\"."
+  }
+
+  validation {
+    condition = alltrue([for l in [
+      var.github_connector.repos, var.github_connector.environments,
+      var.github_connector.production_environments, var.github_connector.change_failure,
+    ] : l == null || alltrue([for e in coalesce(l, []) : e != null])])
+    error_message = "github_connector: repos, environments, production_environments and change_failure must not contain null."
+  }
+}
+
 variable "connector_push" {
   description = <<-EOT
     Optional EventBridge push for connectors (ruling F2), keyed by source name
