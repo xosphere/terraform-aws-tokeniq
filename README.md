@@ -222,7 +222,8 @@ All off by default; each turns on with a flag plus its settings (see
 - **Session analyzer** — `session_analyzer_enabled` + an in-account
   OpenAI-compatible LLM endpoint and key secret.
 - **Connectors** — `connectors` (secret ARNs per connection) and, optionally,
-  `connector_push`. See [Connectors](#connectors).
+  `connector_push`; `github_connector` reuses the git collector's GitHub App.
+  See [Connectors](#connectors).
 - **Metadata export to the hosted plane** — `export_endpoint` +
   `export_tenant_key_secret_arn` (both vendor-supplied at onboarding);
   optionally `export_privatelink_service_name` for a private route. Only
@@ -303,6 +304,57 @@ What the module does with it:
   deployment's partition. The `kms:ViaService` value uses the partition's DNS
   suffix; for `aws-cn` (`amazonaws.com.cn`) it is unverified.
 
+### GitHub connector
+
+The `github` connector (Issues, Deployments and DORA metrics) uses the same
+GitHub App as the git collector, so it needs no new credential. Add Issues:
+Read-only and Deployments: Read-only to the App, have an organization owner
+accept the new permissions, and set `github_connector`:
+
+```hcl
+module "tokeniq" {
+  # ...
+  git_github_app_id                     = "123456"
+  git_github_app_private_key_secret_arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:tokeniq/github-app-key-AbCdEf"
+
+  github_connector = {
+    enabled = true
+    org     = "acme" # github.com/<org>
+    # interval                = "15m"
+    # kms_key_arn             = "arn:aws:kms:us-west-2:123456789012:key/..." # the key secret's CMK, if any
+    # base_url                = "https://github.acme.example/api/v3"         # GitHub Enterprise Server only
+    # repos                   = ["acme/api", "acme/web"]                     # default: every repository of the installation
+    # environments            = ["production", "staging"]                    # default: all
+    # production_environments = ["production"]                               # default: production, prod
+    # change_failure          = ["failure", "error", "rollback"]             # default: failure, error
+    # backfill_from           = "2026-01-01T00:00:00Z"                       # default: 13 months back
+  }
+}
+```
+
+This adds a `github` connection to `connectors` with `secret_arn` set to
+`git_github_app_private_key_secret_arn` and the `app_id` setting set to
+`git_github_app_id`. The git collector reads that secret through the ECS
+execution role, but the connector runner reads it at runtime with the
+**task** role. So the module grants the task role
+`secretsmanager:GetSecretValue` on that one secret, plus `kms:Decrypt` on
+`kms_key_arn` (through Secrets Manager, for that secret only) when you set
+it. The execution role's grant is unchanged. It doesn't need
+`git_github_backfill_enabled`.
+
+- Off by default. With it off, nothing in the plan changes.
+- `git_github_app_private_key_secret_arn` must be the full ARN, including
+  its 6-character suffix, and `git_github_app_id` the App's numeric ID.
+- Use either `github_connector` or a `github` key in `connectors`, not both.
+  A hand-written `connectors.github` pointing at the same secret gets the
+  same grant; `github_connector` just fills it in from the git variables.
+- If you rotate the App's key, update the one secret: the git collector
+  picks it up on its next task start, and the runner re-reads it every 15
+  minutes.
+- The collector image must include the `github` connector (TIQ-683). The
+  runner rejects connector keys it doesn't have, and the collector then
+  fails to start.
+
 ### Egress
 
 The collector's security group allows all outbound traffic, so nothing in the
@@ -316,7 +368,7 @@ private subnets, allow the API host of each connection (output
 | `trello` (built in) | `api.trello.com` |
 | `linear` (built in) | `api.linear.app` |
 | `jira`, `jira_service_management` (planned) | `api.atlassian.com`; `auth.atlassian.com` for OAuth (3LO) |
-| `github` (planned) | `api.github.com`, or your GitHub Enterprise Server `base_url` |
+| `github` (TIQ-683) | `api.github.com`, or your GitHub Enterprise Server `base_url` |
 | `gitlab` (planned) | `gitlab.com`, or your self-managed `base_url` |
 | `pagerduty` (planned) | `api.pagerduty.com` (EU: `api.eu.pagerduty.com`); `identity.pagerduty.com` for OAuth |
 | `datadog` (planned) | `api.<site>` (`api.datadoghq.com`, `api.datadoghq.eu`, …) |
